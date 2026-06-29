@@ -40,11 +40,25 @@ RID_KMO_SAVE_2 = "com.kmo.pdf.editor:id/right_title"
 NOTES_ACTIVITY = "com.miui.notes/.ui.NotesListActivity"
 NOTES_PKG = "com.miui.notes"
 
-# --- Layout constants (measured on Xiaomi Pad 6 Pro landscape) ---
-SCREEN_BOTTOM = 1700
-STEP = 6
-SWIPE_CMD = "input swipe 500 1200 500 800 500"
-SWIPE_UP_CMD = "input swipe 500 800 500 1200 500"
+# --- Layout profiles (measured on Xiaomi Pad 6 Pro) ---
+PROFILES = {
+    "landscape": {
+        "screen_bottom": 1700,
+        "swipe_down": "input swipe 500 1200 500 800 500",
+        "swipe_up": "input swipe 500 800 500 1200 500",
+    },
+    "portrait": {
+        "screen_bottom": 2780,
+        "swipe_down": "input swipe 400 2400 400 1600 500",
+        "swipe_up": "input swipe 400 1600 400 2400 500",
+    },
+}
+
+
+def detect_orientation(xml_str: str) -> str:
+    root = etree.fromstring(xml_str.encode("utf-8"))
+    rotation = root.get("rotation", "1")
+    return "portrait" if rotation in ("0", "2") else "landscape"
 
 
 @dataclass
@@ -132,8 +146,9 @@ def is_on_notes_list(xml_str: str) -> bool:
 class AdbController:
     """Low-level adb shell commands."""
 
-    def __init__(self, timeout: int = 20):
+    def __init__(self, timeout: int = 20, profile: dict | None = None):
         self.timeout = timeout
+        self.profile = profile or PROFILES["landscape"]
 
     def shell(self, cmd: str, timeout: int | None = None) -> str:
         t = timeout or self.timeout
@@ -151,11 +166,11 @@ class AdbController:
         self.shell(f"input tap {x} {y}")
 
     def swipe_down(self):
-        self.shell(SWIPE_CMD)
+        self.shell(self.profile["swipe_down"])
         time.sleep(1.0)
 
     def swipe_up(self):
-        self.shell(SWIPE_UP_CMD)
+        self.shell(self.profile["swipe_up"])
         time.sleep(1.0)
 
     def back(self):
@@ -228,10 +243,11 @@ class ScreenReader:
 class NotesExporter:
     """Main orchestrator: iterate notes list, export handwritten ones to PDF."""
 
-    def __init__(self, adb: AdbController, reader: ScreenReader, device):
+    def __init__(self, adb: AdbController, reader: ScreenReader, device, screen_bottom: int = 1700):
         self.adb = adb
         self.reader = reader
-        self.device = device  # u2 device for click-based interactions (share sheet)
+        self.device = device
+        self.screen_bottom = screen_bottom
         self.seen: set[str] = set()
         self.manifest: list[tuple[int, str, str]] = []
         self.stats = {"handwritten": 0, "text": 0, "skipped_dup": 0, "errors": 0}
@@ -328,9 +344,26 @@ class NotesExporter:
             raise RuntimeError("File name field not found")
         self.adb.tap(pos[0], pos[1])
         time.sleep(0.3)
-        self.adb.shell("input keyevent 67 " * 20)  # clear field (delete x20)
+        # Select all + delete
+        self.adb.shell("input keyevent 29 --longpress")  # long-press A (doesn't work as select-all)
+        self.adb.shell("input keyevent 277")  # KEYCODE_CUT (fallback)
+        time.sleep(0.1)
+        self.adb.shell("input keyevent 67 " * 20)
         time.sleep(0.2)
-        self.adb.shell(f"input text '{filename}'")
+        # Clipboard paste: supports Cyrillic and spaces unlike input text
+        escaped = filename.replace("'", "'\\''")
+        self.adb.shell(f"am broadcast -a clipper.set -e text '{escaped}' 2>/dev/null; "
+                        f"input keyevent 279")  # KEYCODE_PASTE
+        time.sleep(0.1)
+        # Fallback: use u2 set_text if paste didn't work
+        try:
+            field = self.device(resourceId=RID_KMO_NAME)
+            if field.exists:
+                current = (field.get_text() or "").strip()
+                if not current or current == "Untitled":
+                    field.set_text(filename)
+        except Exception:
+            pass
         time.sleep(0.3)
         # Final Save
         self._adb_tap_element(RID_KMO_SAVE_2, timeout=10)
@@ -364,7 +397,7 @@ class NotesExporter:
             last_top_title = top.title
             last_top_cy = top.cy
 
-            visible = [r for r in rows[:STEP] if r.y_bottom <= SCREEN_BOTTOM]
+            visible = [r for r in rows if r.y_bottom <= self.screen_bottom]
 
             for row in visible:
                 created = self.tap_and_wait_open(row.cx, row.cy)
@@ -437,9 +470,11 @@ def connect_and_run(dry_run=True, limit=None):
 
     device = u2.connect()
     device.implicitly_wait(0)
-    adb = AdbController()
     reader = ScreenReader(device)
-    exporter = NotesExporter(adb, reader, device)
+    orientation = detect_orientation(reader.dump_xml())
+    profile = PROFILES[orientation]
+    adb = AdbController(profile=profile)
+    exporter = NotesExporter(adb, reader, device, screen_bottom=profile["screen_bottom"])
     return exporter.run(dry_run=dry_run, limit=limit)
 
 
@@ -465,7 +500,10 @@ if __name__ == "__main__":
 
     device = u2.connect()
     device.implicitly_wait(0)
-    adb = AdbController()
     reader = ScreenReader(device)
-    exporter = NotesExporter(adb, reader, device)
+    orientation = detect_orientation(reader.dump_xml())
+    profile = PROFILES[orientation]
+    log.info("Detected orientation: %s (screen_bottom=%d)", orientation, profile["screen_bottom"])
+    adb = AdbController(profile=profile)
+    exporter = NotesExporter(adb, reader, device, screen_bottom=profile["screen_bottom"])
     exporter.run(dry_run=args.dry_run, limit=args.limit, manifest_path=args.manifest)
